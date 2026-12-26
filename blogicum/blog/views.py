@@ -1,55 +1,64 @@
 from django.contrib.auth import get_user_model
+from django.contrib.auth.decorators import login_required
 from django.contrib.auth.forms import UserCreationForm
-from django.contrib.auth.mixins import LoginRequiredMixin
+from django.core.paginator import Paginator
+from django.db.models import Count
 from django.shortcuts import get_object_or_404, redirect, render
-from django.urls import reverse, reverse_lazy
-from django.views.generic import (
-    CreateView, DeleteView, DetailView, ListView, UpdateView,
-)
+from django.urls import reverse_lazy
+from django.utils import timezone
+from django.views.decorators.http import require_http_methods, require_POST
+from django.views.generic import CreateView
 
 from .forms import AccountForm, PublicationForm, ResponseForm
 from .models import Category, Comment, Post
 
 
-class PostFeed(ListView):
-    """Общие настройки для трёх списков публикаций."""
-
-    model = Post
-    paginate_by = 10
-
-    def get_queryset(self):
-        return Post.objects.public().with_details()
-
-
-class HomePage(PostFeed):
-    template_name = 'blog/index.html'
-
-
-class CategoryPage(PostFeed):
-    template_name = 'blog/category.html'
-
-    def get_queryset(self):
-        self.category = get_object_or_404(
-            Category, slug=self.kwargs['category_slug'], is_published=True,
+def get_posts(posts, only_published=True):
+    """Фильтрует публикации и добавляет количество комментариев."""
+    if only_published:
+        posts = posts.filter(
+            is_published=True,
+            category__is_published=True,
+            pub_date__lte=timezone.now(),
         )
-        return super().get_queryset().filter(category=self.category)
+    return posts.select_related(
+        'author', 'category', 'location',
+    ).annotate(
+        comment_count=Count('comments'),
+    ).order_by(*Post._meta.ordering)
 
-    def get_context_data(self, **kwargs):
-        return super().get_context_data(category=self.category, **kwargs)
+
+def paginate_posts(request, posts):
+    """Возвращает одну страницу списка публикаций."""
+    paginator = Paginator(posts, 10)
+    return paginator.get_page(request.GET.get('page'))
 
 
-class ProfilePage(PostFeed):
-    template_name = 'blog/profile.html'
+def index(request):
+    posts = get_posts(Post.objects.all())
+    return render(request, 'blog/index.html', {
+        'page_obj': paginate_posts(request, posts),
+    })
 
-    def get_queryset(self):
-        self.profile = get_object_or_404(
-            get_user_model(), username=self.kwargs['username'],
-        )
-        posts = Post.objects.visible_to(self.request.user).with_details()
-        return posts.filter(author=self.profile)
 
-    def get_context_data(self, **kwargs):
-        return super().get_context_data(profile=self.profile, **kwargs)
+def category_posts(request, category_slug):
+    category = get_object_or_404(
+        Category, slug=category_slug, is_published=True,
+    )
+    posts = get_posts(category.posts.all())
+    return render(request, 'blog/category.html', {
+        'category': category,
+        'page_obj': paginate_posts(request, posts),
+    })
+
+
+def profile(request, username):
+    user = get_object_or_404(get_user_model(), username=username)
+    posts = get_posts(user.posts.all(), only_published=request.user != user)
+    return render(request, 'blog/profile.html', {
+        'profile': user,
+        'page_obj': paginate_posts(request, posts),
+    })
 
 
 class RegistrationPage(CreateView):
@@ -58,127 +67,122 @@ class RegistrationPage(CreateView):
     success_url = reverse_lazy('login')
 
 
-class ProfileSettings(LoginRequiredMixin, UpdateView):
-    template_name = 'blog/user.html'
-    form_class = AccountForm
-
-    def get_object(self, queryset=None):
-        return self.request.user
-
-    def get_success_url(self):
-        return reverse('blog:profile', args=[self.object.username])
-
-
-class PostPage(DetailView):
-    template_name = 'blog/detail.html'
-    model = Post
-    pk_url_kwarg = 'post_id'
-
-    def get_queryset(self):
-        return Post.objects.visible_to(self.request.user).with_details()
-
-    def get_context_data(self, **kwargs):
-        context = super().get_context_data(**kwargs)
-        context['form'] = ResponseForm()
-        context['comments'] = self.object.comments.select_related('author')
-        return context
+@login_required
+@require_http_methods(['GET', 'HEAD', 'POST'])
+def edit_profile(request):
+    form = AccountForm(request.POST or None, instance=request.user)
+    if form.is_valid():
+        form.save()
+        return redirect('blog:profile', username=request.user.username)
+    return render(request, 'blog/user.html', {'form': form})
 
 
-class AuthorOnlyMixin(LoginRequiredMixin):
-    """Проверка владельца объекта до любого изменения или удаления."""
-
-    def dispatch(self, request, *args, **kwargs):
-        if request.user.is_authenticated:
-            target = self.get_object()
-            if target.author_id != request.user.pk:
-                return redirect('blog:post_detail', post_id=kwargs['post_id'])
-        return super().dispatch(request, *args, **kwargs)
-
-
-class NewPost(LoginRequiredMixin, CreateView):
-    model = Post
-    form_class = PublicationForm
-    template_name = 'blog/create.html'
-
-    def form_valid(self, form):
-        form.instance.author = self.request.user
-        return super().form_valid(form)
-
-    def get_success_url(self):
-        return reverse('blog:profile', args=[self.request.user.username])
-
-
-class PostEditor(AuthorOnlyMixin, UpdateView):
-    model = Post
-    form_class = PublicationForm
-    template_name = 'blog/create.html'
-    pk_url_kwarg = 'post_id'
-
-    def get_success_url(self):
-        return reverse('blog:post_detail', args=[self.object.pk])
-
-
-class PostRemoval(AuthorOnlyMixin, DeleteView):
-    http_method_names = ['get', 'post', 'head', 'options']
-    model = Post
-    template_name = 'blog/create.html'
-    pk_url_kwarg = 'post_id'
-
-    def get_context_data(self, **kwargs):
-        context = super().get_context_data(**kwargs)
-        context['form'] = PublicationForm(instance=self.object)
-        return context
-
-    def get_success_url(self):
-        return reverse('blog:profile', args=[self.request.user.username])
-
-
-class NewComment(LoginRequiredMixin, CreateView):
-    model = Comment
-    form_class = ResponseForm
-    http_method_names = ['post', 'options']
-
-    def post(self, request, *args, **kwargs):
-        self.post_record = get_object_or_404(
-            Post.objects.visible_to(request.user), pk=kwargs['post_id'],
-        )
-        return super().post(request, *args, **kwargs)
-
-    def form_valid(self, form):
-        form.instance.author = self.request.user
-        form.instance.post = self.post_record
-        return super().form_valid(form)
-
-    def form_invalid(self, form):
-        return render(self.request, 'blog/detail.html', {
-            'post': self.post_record,
-            'form': form,
-            'comments': self.post_record.comments.select_related('author'),
-        })
-
-    def get_success_url(self):
-        return reverse('blog:post_detail', args=[self.post_record.pk])
-
-
-class CommentAccess(AuthorOnlyMixin):
-    model = Comment
-    template_name = 'blog/comment.html'
-    pk_url_kwarg = 'comment_id'
-
-    def get_queryset(self):
+def post_detail(request, post_id):
+    post = get_object_or_404(Post.objects.all(), pk=post_id)
+    if request.user != post.author:
         post = get_object_or_404(
-            Post.objects.visible_to(self.request.user),
-            pk=self.kwargs['post_id'],
+            get_posts(Post.objects.all()), pk=post_id,
         )
-        return Comment.objects.filter(post=post)
-
-    def get_success_url(self):
-        return reverse('blog:post_detail', args=[self.kwargs['post_id']])
-
-
-class CommentEditor(CommentAccess, UpdateView):
-    form_class = ResponseForm
+    return render(request, 'blog/detail.html', {
+        'post': post,
+        'form': ResponseForm(),
+        'comments': post.comments.select_related('author'),
+    })
 
 
-class CommentRemoval(CommentAccess, DeleteView):
-    http_method_names = ['get', 'post', 'head', 'options']
+@login_required
+@require_http_methods(['GET', 'HEAD', 'POST'])
+def create_post(request):
+    form = PublicationForm(request.POST or None, request.FILES or None)
+    if form.is_valid():
+        post = form.save(commit=False)
+        post.author = request.user
+        post.save()
+        return redirect('blog:profile', username=request.user.username)
+    return render(request, 'blog/create.html', {'form': form})
+
+
+@login_required
+@require_http_methods(['GET', 'HEAD', 'POST'])
+def edit_post(request, post_id):
+    post = get_object_or_404(Post, pk=post_id)
+    if request.user != post.author:
+        return redirect('blog:post_detail', post_id=post_id)
+    form = PublicationForm(
+        request.POST or None, request.FILES or None, instance=post,
+    )
+    if form.is_valid():
+        form.save()
+        return redirect('blog:post_detail', post_id=post_id)
+    return render(request, 'blog/create.html', {'form': form})
+
+
+@login_required
+@require_http_methods(['GET', 'HEAD', 'POST'])
+def delete_post(request, post_id):
+    post = get_object_or_404(Post, pk=post_id)
+    if request.user != post.author:
+        return redirect('blog:post_detail', post_id=post_id)
+    if request.method == 'POST':
+        post.delete()
+        return redirect('blog:profile', username=request.user.username)
+    return render(request, 'blog/create.html', {
+        'form': PublicationForm(instance=post),
+    })
+
+
+def get_visible_post(user, post_id):
+    """Возвращает доступный пользователю пост или ошибку 404."""
+    post = get_object_or_404(Post, pk=post_id)
+    if user != post.author:
+        post = get_object_or_404(
+            get_posts(Post.objects.all()), pk=post_id,
+        )
+    return post
+
+
+@login_required
+@require_POST
+def add_comment(request, post_id):
+    post = get_visible_post(request.user, post_id)
+    form = ResponseForm(request.POST)
+    if form.is_valid():
+        comment = form.save(commit=False)
+        comment.author = request.user
+        comment.post = post
+        comment.save()
+        return redirect('blog:post_detail', post_id=post_id)
+    return render(request, 'blog/detail.html', {
+        'post': post,
+        'form': form,
+        'comments': post.comments.select_related('author'),
+    })
+
+
+@login_required
+@require_http_methods(['GET', 'HEAD', 'POST'])
+def edit_comment(request, post_id, comment_id):
+    post = get_visible_post(request.user, post_id)
+    comment = get_object_or_404(Comment, pk=comment_id, post=post)
+    if request.user != comment.author:
+        return redirect('blog:post_detail', post_id=post_id)
+    form = ResponseForm(request.POST or None, instance=comment)
+    if form.is_valid():
+        form.save()
+        return redirect('blog:post_detail', post_id=post_id)
+    return render(request, 'blog/comment.html', {
+        'comment': comment, 'form': form,
+    })
+
+
+@login_required
+@require_http_methods(['GET', 'HEAD', 'POST'])
+def delete_comment(request, post_id, comment_id):
+    post = get_visible_post(request.user, post_id)
+    comment = get_object_or_404(Comment, pk=comment_id, post=post)
+    if request.user != comment.author:
+        return redirect('blog:post_detail', post_id=post_id)
+    if request.method == 'POST':
+        comment.delete()
+        return redirect('blog:post_detail', post_id=post_id)
+    return render(request, 'blog/comment.html', {'comment': comment})
