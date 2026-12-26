@@ -1,6 +1,5 @@
 from django.contrib.auth import get_user_model
 from django.db import models
-from django.utils import timezone
 
 from core.constants import FIELDS_MAX_LENGTH, STR_LENGTH
 from core.models import PublishedAndCreatedAt
@@ -37,30 +36,6 @@ class Location(PublishedAndCreatedAt):
         return self.name[:STR_LENGTH]
 
 
-class PostQuerySet(models.QuerySet):
-    def public(self):
-        """Посты, которые уже можно показывать любому посетителю."""
-        return self.filter(
-            is_published=True,
-            category__is_published=True,
-            pub_date__lte=timezone.now(),
-        )
-
-    def visible_to(self, user):
-        """Собственные посты видны автору независимо от статуса публикации."""
-        published = self.public()
-        if user.is_authenticated:
-            return published | self.filter(author=user)
-        return published
-
-    def with_details(self):
-        return self.select_related(
-            'author', 'category', 'location',
-        ).annotate(
-            comment_count=models.Count('comments'),
-        ).order_by('-pub_date', '-pk')
-
-
 class Post(PublishedAndCreatedAt):
     title = models.CharField('Заголовок', max_length=FIELDS_MAX_LENGTH)
     text = models.TextField('Текст')
@@ -89,8 +64,6 @@ class Post(PublishedAndCreatedAt):
     image = models.ImageField(
         'Изображение', upload_to='post_images/', blank=True,
     )
-
-    objects = PostQuerySet.as_manager()
 
     class Meta:
         default_related_name = 'posts'
