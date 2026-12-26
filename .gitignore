@@ -150,3 +150,8 @@ media/
 
 sent_emails/
 
+
+# Собранная статика и исходные заготовки курса
+static/
+static-dev/
+html/
